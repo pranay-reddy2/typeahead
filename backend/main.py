@@ -236,7 +236,14 @@ class RedisCache:
                 return None
             except Exception:
                 pass
-        return self._mem_get("trending:global")
+        # In-memory fallback stores a {query: count} dict, not a list — convert
+        # to the same shape the Redis path returns so callers never see the difference.
+        entry = self._mem_get("trending:global")
+        if not entry:
+            return None
+        sorted_items = sorted(entry.items(), key=lambda kv: -kv[1])
+        return [{"query": q, "count": int(c), "score": round(c / 1000, 4)}
+                for q, c in sorted_items]
 
     def record_trending(self, query: str, increment: float = 1.0):
         """Atomic ZINCRBY — no race conditions."""
@@ -542,7 +549,7 @@ def submit_search(event: SearchEvent, background_tasks: BackgroundTasks):
     """
     1. Redis ZINCRBY trending:global
     2. Redis LPUSH search:events
-    3. Invalidate all suggest:* keys for query prefixes
+    3. Invalidate suggest:* cache keys for the query's prefixes (NOT trending)
     4. Auto-flush buffer when BATCH_SIZE reached
     """
     query = event.query.lower().strip()
@@ -555,7 +562,6 @@ def submit_search(event: SearchEvent, background_tasks: BackgroundTasks):
         background_tasks.add_task(_do_flush)
 
     cleared = redis_cache.invalidate_prefix(query)
-    redis_cache.invalidate_trending()
 
     return {
         "status":          "logged",
